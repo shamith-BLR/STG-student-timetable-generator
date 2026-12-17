@@ -27,35 +27,34 @@
 
       <div class="field-row">
         <div class="field">
-          <label for="f-class">Class or year</label>
-          <input id="f-class" name="klass" type="text" placeholder="e.g. 10-B or Year 2" required>
+          <label for="f-branch">Branch</label>
+          <select id="f-branch" name="branch" required>
+            <option value="" disabled selected>Choose your branch</option>
+          </select>
         </div>
         <div class="field">
-          <span class="label">Institution type</span>
-          <div class="segmented" role="radiogroup" aria-label="Institution type">
-            <input type="radio" id="t-school" name="type" value="School" checked>
-            <label for="t-school">School</label>
-            <input type="radio" id="t-college" name="type" value="College">
-            <label for="t-college">College</label>
-          </div>
+          <label for="f-year">Year</label>
+          <select id="f-year" name="year" required>
+            <option value="" disabled selected>Choose your year</option>
+          </select>
         </div>
       </div>
 
       <div class="field">
-        <label for="f-inst" id="inst-label">School name</label>
-        <input id="f-inst" name="institution" type="text" required>
+        <label for="f-inst">College name</label>
+        <input id="f-inst" name="institution" type="text" autocomplete="organization" required>
       </div>
 
       <div class="divider"></div>
 
       <div class="field-row">
         <div class="field">
-          <label for="f-start">Study day begins</label>
-          <input id="f-start" name="start" type="time" value="16:00" required>
+          <span class="label" id="l-start">Study day begins</span>
+          <div class="time12" id="tp-start" role="group" aria-labelledby="l-start"></div>
         </div>
         <div class="field">
-          <label for="f-end">Study day ends</label>
-          <input id="f-end" name="end" type="time" value="20:00" required>
+          <span class="label" id="l-end">Study day ends</span>
+          <div class="time12" id="tp-end" role="group" aria-labelledby="l-end"></div>
         </div>
       </div>
 
@@ -110,6 +109,11 @@
 
     <!-- Subjects -->
     <main id="tab-subjects" class="panel" role="tabpanel">
+      <div class="suggest-bar">
+        <p id="suggest-text"></p>
+        <button type="button" class="btn ghost" id="btn-restore" hidden>Restore suggested subjects</button>
+      </div>
+
       <form id="subject-form" class="add-subject" novalidate>
         <div class="field">
           <label for="s-name">Subject</label>
@@ -161,6 +165,29 @@
     </main>
   </section>
 
+  <dialog id="edit-dialog" class="dialog">
+    <form id="edit-form" method="dialog" novalidate>
+      <h2 class="h2">Edit subject</h2>
+      <div class="field">
+        <label for="e-name">Subject</label>
+        <input id="e-name" type="text" required>
+      </div>
+      <div class="field">
+        <label for="e-teacher">Teacher <em>(optional)</em></label>
+        <input id="e-teacher" type="text" placeholder="Mrs. Rao">
+      </div>
+      <div class="field">
+        <label for="e-exam">Exam date</label>
+        <input id="e-exam" type="date">
+      </div>
+      <div class="actions">
+        <button type="submit" class="btn primary">Save changes</button>
+        <button type="button" class="btn link" id="e-cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="js/curriculum.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

@@ -11,8 +11,10 @@
 
   const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const DAYS_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-  const SUBJECT_COLORS = ["#5c4130", "#86664b", "#9a7a3f", "#6b5a3a", "#a1634a", "#4d5b45", "#7a5b6b", "#58687a"];
-  const STORE_KEY = "stg:v1";
+  // Muted earthy tones, ordered so neighbouring subjects look clearly different.
+  const SUBJECT_COLORS = ["#7a4a2e", "#4f6a8f", "#4f7a5a", "#b0793a", "#7b5a8f", "#3f7a7a", "#a64f5f", "#8a8a3c", "#75706a", "#c0653f", "#3f5d4a", "#a08a2c"];
+  const STORE_KEY = "stg:v2";
+  const CUR = window.STG_CURRICULUM;
 
   const toMin = (hhmm) => { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; };
   const fmtTime = (min) => {
@@ -43,6 +45,52 @@
 
   let editing = false;
   let currentTab = "subjects";
+
+  const yearLabel = (y) => CUR.years[y - 1];
+  const branchName = (code) => (CUR.branches.find((b) => b.code === code) || {}).name || code;
+
+  // First palette colour not already used, so every subject looks different.
+  function nextColor() {
+    const used = new Set(state.subjects.map((s) => s.color));
+    return SUBJECT_COLORS.find((c) => !used.has(c)) || SUBJECT_COLORS[state.subjects.length % SUBJECT_COLORS.length];
+  }
+
+  // Built-in subjects for the student's branch and year.
+  const suggestedFor = (p) => (p && CUR.subjects[p.branch] && CUR.subjects[p.branch][p.year]) || [];
+
+  function addSuggested(p) {
+    const have = new Set(state.subjects.map((s) => s.name.toLowerCase()));
+    let added = 0;
+    suggestedFor(p).forEach((name) => {
+      if (have.has(name.toLowerCase())) return;
+      state.subjects.push({ id: uid(), name, teacher: "", exam: "", color: nextColor(), builtin: true });
+      added++;
+    });
+    return added;
+  }
+
+  /* ───────── 12-hour time pickers ───────── */
+  function mountTimePicker(id) {
+    const hours = Array.from({ length: 12 }, (_, i) => i + 1);
+    const mins = Array.from({ length: 12 }, (_, i) => i * 5);
+    $("#" + id).innerHTML =
+      `<select aria-label="Hour" data-p="h">${hours.map((h) => `<option value="${h}">${h}</option>`).join("")}</select>` +
+      `<select aria-label="Minutes" data-p="m">${mins.map((m) => `<option value="${m}">${String(m).padStart(2, "0")}</option>`).join("")}</select>` +
+      `<select aria-label="AM or PM" data-p="a"><option>AM</option><option>PM</option></select>`;
+  }
+  function setTimePicker(id, hhmm) {
+    const [h24, m] = hhmm.split(":").map(Number);
+    const box = $("#" + id);
+    $('[data-p="h"]', box).value = h24 % 12 || 12;
+    $('[data-p="m"]', box).value = m - (m % 5);
+    $('[data-p="a"]', box).value = h24 < 12 ? "AM" : "PM";
+  }
+  function getTimePicker(id) {
+    const box = $("#" + id);
+    const h = +$('[data-p="h"]', box).value % 12, m = +$('[data-p="m"]', box).value;
+    const pm = $('[data-p="a"]', box).value === "PM";
+    return `${String(h + (pm ? 12 : 0)).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
 
   /* ───────── Toast ───────── */
   let toastTimer;
@@ -80,9 +128,10 @@
     upd();
   }
 
-  function updateInstLabel() {
-    const type = loginForm.elements.type.value;
-    $("#inst-label").textContent = `${type} name`;
+  function buildSelects() {
+    $("#f-branch").insertAdjacentHTML("beforeend", CUR.branches.map((b) => `<option value="${b.code}">${b.code} – ${b.name}</option>`).join(""));
+    $("#f-year").insertAdjacentHTML("beforeend", CUR.years.map((y, i) => `<option value="${i + 1}">${y}</option>`).join(""));
+    mountTimePicker("tp-start"); mountTimePicker("tp-end");
   }
 
   function fillLogin() {
@@ -90,19 +139,18 @@
     buildDayPicker(p ? p.days : [0, 1, 2, 3, 4, 5]);
     if (p) {
       loginForm.elements.name.value = p.name;
-      loginForm.elements.klass.value = p.klass;
+      loginForm.elements.branch.value = p.branch;
+      loginForm.elements.year.value = p.year;
       loginForm.elements.institution.value = p.institution;
-      loginForm.elements.type.value = p.type;
-      loginForm.elements.start.value = p.start;
-      loginForm.elements.end.value = p.end;
       loginForm.elements.studyMin.value = p.studyMin;
       loginForm.elements.breakMin.value = p.breakMin;
     }
+    setTimePicker("tp-start", p ? p.start : "16:00");
+    setTimePicker("tp-end", p ? p.end : "20:00");
     $("#login-submit").textContent = p ? "Save changes" : "Continue";
     $("#login-cancel").hidden = !p;
     $("#login-reset").hidden = !p;
     $("#login-error").hidden = true;
-    updateInstLabel();
     $("#o-study").textContent = `${loginForm.elements.studyMin.value} min`;
     $("#o-break").textContent = `${loginForm.elements.breakMin.value} min`;
     paintSlider($("#f-study")); paintSlider($("#f-break"));
@@ -122,34 +170,42 @@
   }
 
   loginForm.addEventListener("input", (e) => e.target.classList.remove("invalid"));
-  loginForm.addEventListener("change", (e) => { if (e.target.name === "type") updateInstLabel(); });
+  loginForm.addEventListener("change", (e) => e.target.classList.remove("invalid"));
 
   loginForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const f = loginForm.elements;
-    const name = f.name.value.trim(), klass = f.klass.value.trim(), institution = f.institution.value.trim();
+    const name = f.name.value.trim(), institution = f.institution.value.trim();
     if (!name) return showError("Enter your name to continue.", f.name);
-    if (!klass) return showError("Enter your class or year.", f.klass);
-    if (!institution) return showError(`Enter your ${f.type.value.toLowerCase()} name.`, f.institution);
+    if (!f.branch.value) return showError("Choose your branch.", f.branch);
+    if (!f.year.value) return showError("Choose your year.", f.year);
+    if (!institution) return showError("Enter your college name.", f.institution);
 
     const days = $$("#day-picker input:checked").map((i) => +i.value);
     if (!days.length) return showError("Choose at least one study day.");
 
     const studyMin = +f.studyMin.value, breakMin = +f.breakMin.value;
-    const start = f.start.value, end = f.end.value;
-    if (!start || !end) return showError("Set when your study day begins and ends.", f.start);
-    if (toMin(end) < toMin(start) + studyMin) return showError("Your study day is shorter than one session. Move the end time later or shorten the session.", f.end);
+    const start = getTimePicker("tp-start"), end = getTimePicker("tp-end");
+    if (toMin(end) < toMin(start) + studyMin) return showError("Your study day is shorter than one session. Move the end time later, or shorten the session.", $("#tp-end select"));
 
-    const profile = { name, klass, institution, type: f.type.value, start, end, studyMin, breakMin, days };
+    const profile = { name, branch: f.branch.value, year: +f.year.value, institution, start, end, studyMin, breakMin, days };
 
     // If the schedule shape changed, the old timetable no longer fits.
     const shape = (p) => p && JSON.stringify([p.start, p.end, p.studyMin, p.breakMin, p.days]);
     if (shape(state.profile) !== shape(profile)) { state.timetable = null; editing = false; }
 
+    // New branch or year: swap the built-in subjects, keep any the student added themselves.
+    const old = state.profile;
+    const curChanged = !old || old.branch !== profile.branch || old.year !== profile.year;
+    if (curChanged) {
+      state.subjects = state.subjects.filter((s) => !s.builtin);
+      state.timetable = null; editing = false;
+    }
     state.profile = profile;
+    const added = curChanged ? addSuggested(profile) : 0;
     save();
     showMain();
-    toast("Profile saved");
+    toast(added ? `${added} ${profile.branch} subjects loaded` : "Profile saved");
   });
 
   $("#login-cancel").addEventListener("click", showMain);
@@ -172,7 +228,8 @@
     $("#view-main").hidden = false;
     const p = state.profile;
     $("#who-name").textContent = p.name;
-    $("#who-meta").textContent = `${p.klass}, ${p.institution}`;
+    $("#who-meta").textContent = `${p.branch}, ${yearLabel(p.year)}, ${p.institution}`;
+    $("#suggest-text").innerHTML = `Suggested subjects for <strong>${esc(branchName(p.branch))}, ${yearLabel(p.year)}</strong> are ready. Tap a card to flip it, then edit to add your teacher and exam date.`;
     renderCards();
     renderTimetable();
     switchTab(currentTab, true);
@@ -213,7 +270,7 @@
       id: uid(), name,
       teacher: $("#s-teacher").value.trim(),
       exam: $("#s-exam").value || "",
-      color: SUBJECT_COLORS[state.subjects.length % SUBJECT_COLORS.length],
+      color: nextColor(),
     });
     save();
     e.target.reset();
@@ -232,6 +289,8 @@
 
   function renderCards() {
     const counts = slotCounts();
+    const have = new Set(state.subjects.map((s) => s.name.toLowerCase()));
+    $("#btn-restore").hidden = suggestedFor(state.profile).every((n) => have.has(n.toLowerCase()));
     $("#cards").innerHTML = state.subjects.map((s, i) => `
       <article class="card" tabindex="0" role="button" aria-pressed="false" aria-label="${esc(s.name)} – flip card" data-id="${s.id}" style="--accent:${s.color}; animation-delay:${Math.min(i, 8) * 50}ms">
         <div class="card-tilt"><div class="card-inner">
@@ -247,7 +306,10 @@
               <div><dt>Teacher</dt><dd>${s.teacher ? esc(s.teacher) : '<span class="none">Not added</span>'}</dd></div>
               <div><dt>Exam</dt><dd>${s.exam ? `${fmtDate(s.exam)}<br><small class="none">${countdown(s.exam)}</small>` : '<span class="none">No date set</span>'}</dd></div>
             </dl>
-            <button type="button" class="remove" data-remove>Remove subject</button>
+            <div class="back-actions">
+              <button type="button" class="edit" data-edit>Edit details</button>
+              <button type="button" class="remove" data-remove>Remove</button>
+            </div>
           </div>
         </div></div>
       </article>`).join("");
@@ -265,12 +327,13 @@
   cards.addEventListener("click", (e) => {
     const card = e.target.closest(".card");
     if (!card) return;
+    if (e.target.closest("[data-edit]")) { e.stopPropagation(); openEdit(card.dataset.id); return; }
     const rm = e.target.closest("[data-remove]");
     if (rm) {
       e.stopPropagation();
       if (!rm.classList.contains("confirm")) {
-        rm.classList.add("confirm"); rm.textContent = "Tap again to confirm";
-        setTimeout(() => { if (rm.isConnected) { rm.classList.remove("confirm"); rm.textContent = "Remove subject"; } }, 2500);
+        rm.classList.add("confirm"); rm.textContent = "Tap again";
+        setTimeout(() => { if (rm.isConnected) { rm.classList.remove("confirm"); rm.textContent = "Remove"; } }, 2500);
         return;
       }
       removeSubject(card.dataset.id, card);
@@ -285,7 +348,7 @@
   });
 
   // Touch / mouse feedback: card dips under a finger, and tilts toward the pointer on desktop.
-  cards.addEventListener("pointerdown", (e) => { const c = e.target.closest(".card"); if (c && !e.target.closest("[data-remove]")) c.classList.add("pressed"); });
+  cards.addEventListener("pointerdown", (e) => { const c = e.target.closest(".card"); if (c && !e.target.closest("[data-remove],[data-edit]")) c.classList.add("pressed"); });
   const unpress = () => $$(".card.pressed", cards).forEach((c) => c.classList.remove("pressed"));
   ["pointerup", "pointercancel", "pointerleave"].forEach((ev) => cards.addEventListener(ev, unpress, true));
   cards.addEventListener("pointermove", (e) => {
@@ -301,6 +364,39 @@
   cards.addEventListener("pointerout", (e) => {
     const c = e.target.closest(".card");
     if (c && !c.contains(e.relatedTarget)) { c.classList.remove("tracking"); c.style.setProperty("--rx", "0deg"); c.style.setProperty("--ry", "0deg"); }
+  });
+
+  /* Edit dialog */
+  const dlg = $("#edit-dialog");
+  let editId = null;
+  function openEdit(id) {
+    const s = state.subjects.find((x) => x.id === id);
+    if (!s) return;
+    editId = id;
+    $("#e-name").value = s.name; $("#e-teacher").value = s.teacher || ""; $("#e-exam").value = s.exam || "";
+    $("#e-name").classList.remove("invalid");
+    if (dlg.showModal) dlg.showModal(); else dlg.setAttribute("open", "");
+    $("#e-teacher").focus();
+  }
+  const closeEdit = () => { if (dlg.close) dlg.close(); else dlg.removeAttribute("open"); editId = null; };
+  $("#e-cancel").addEventListener("click", closeEdit);
+  dlg.addEventListener("click", (e) => { if (e.target === dlg) closeEdit(); });
+  $("#edit-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const s = state.subjects.find((x) => x.id === editId);
+    const name = $("#e-name").value.trim();
+    if (!s) return closeEdit();
+    if (!name) { $("#e-name").classList.add("invalid"); $("#e-name").focus(); return; }
+    if (state.subjects.some((x) => x.id !== s.id && x.name.toLowerCase() === name.toLowerCase())) { toast(`${name} is already on your list`); return; }
+    s.name = name; s.teacher = $("#e-teacher").value.trim(); s.exam = $("#e-exam").value || "";
+    save(); closeEdit(); renderCards(); renderTimetable();
+    toast("Subject updated");
+  });
+
+  $("#btn-restore").addEventListener("click", () => {
+    const n = addSuggested(state.profile);
+    save(); renderCards(); renderTimetable();
+    toast(n ? `${n} ${n === 1 ? "subject" : "subjects"} restored. Regenerate to include ${n === 1 ? "it" : "them"}` : "Nothing to restore");
   });
 
   function removeSubject(id, card) {
@@ -598,6 +694,7 @@
   document.addEventListener("dragstart", (e) => { if (editing) e.preventDefault(); });
 
   /* ───────── Boot ───────── */
+  buildSelects();
   bindSliders();
   state.profile ? showMain() : showLogin();
 })();
