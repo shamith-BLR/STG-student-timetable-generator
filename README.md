@@ -27,9 +27,18 @@ index.html          page markup
 css/styles.css      palette, type and layout
 js/curriculum.js    built-in branch and year subject database
 js/app.js           state, generation algorithm, flash cards, drag and drop
-fonts/            drop The Seasons here (see fonts/README.md)
+fonts/              optional offline copy of Google Sans
 ```
 
 ## Open in GitHub Desktop
 
 File → Add Local Repository… → choose this folder.
+
+## Changing the font
+
+The whole app uses one font, set in two places:
+
+1. `index.html`: the Google Fonts `<link>` that loads it.
+2. `css/styles.css`: the `--font` variable at the top of `:root`.
+
+Replace both with the same family name (for example `DM Sans`) and every part of the app updates.

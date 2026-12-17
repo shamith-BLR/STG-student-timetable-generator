@@ -69,6 +69,117 @@
     return added;
   }
 
+  /* ───────── Custom drop-downs (themed replacement for native <select>) ─────────
+     The real <select> stays in the DOM (hidden) so the rest of the code can keep
+     reading and setting `.value`; the custom UI mirrors it. */
+  const dropdowns = [];
+  function enhanceSelect(sel, opts = {}) {
+    const wrap = document.createElement("div");
+    wrap.className = "dd" + (opts.wide ? " dd-wide" : "");
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    sel.classList.add("dd-native");
+    sel.tabIndex = -1;
+    sel.setAttribute("aria-hidden", "true");
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "dd-trigger";
+    btn.setAttribute("role", "combobox");
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-controls", `${sel.id}-list`);
+    const lab = sel.getAttribute("aria-label") || (sel.labels && sel.labels[0] && sel.labels[0].textContent);
+    if (lab) btn.setAttribute("aria-label", lab);
+    btn.innerHTML = '<span class="dd-value"></span><span class="dd-chev" aria-hidden="true"></span>';
+    const valueEl = btn.firstChild;
+
+    const list = document.createElement("ul");
+    list.className = "dd-list";
+    list.id = `${sel.id}-list`;
+    list.setAttribute("role", "listbox");
+    list.hidden = true;
+    wrap.append(btn, list);
+
+    const options = [...sel.options].filter((o) => !o.disabled);
+    list.innerHTML = options.map((o, i) => {
+      const [a, b] = o.text.split(" – ");
+      return `<li role="option" id="${sel.id}-o${i}" data-i="${i}">${b ? `<b>${esc(a)}</b><small>${esc(b)}</small>` : esc(o.text)}</li>`;
+    }).join("");
+    const items = [...list.children];
+
+    let isOpen = false, active = -1, typed = "", typedTimer;
+
+    function sync() {
+      const cur = sel.selectedOptions[0];
+      valueEl.textContent = cur ? cur.text : "";
+      btn.classList.toggle("placeholder", !sel.value);
+      items.forEach((li, i) => li.setAttribute("aria-selected", String(options[i].value === sel.value)));
+    }
+    function setActive(i, scroll = true) {
+      active = Math.max(0, Math.min(items.length - 1, i));
+      items.forEach((li, k) => li.classList.toggle("active", k === active));
+      btn.setAttribute("aria-activedescendant", items[active].id);
+      if (scroll && items[active].scrollIntoView) items[active].scrollIntoView({ block: "nearest" });
+    }
+    function openList() {
+      if (isOpen) return;
+      dropdowns.forEach((d) => d.close());
+      const r = btn.getBoundingClientRect();
+      const below = window.innerHeight - r.bottom;
+      wrap.classList.toggle("up", below < 300 && r.top > below);
+      isOpen = true; list.hidden = false;
+      wrap.classList.add("open");
+      btn.setAttribute("aria-expanded", "true");
+      const sIdx = options.findIndex((o) => o.value === sel.value);
+      setActive(sIdx >= 0 ? sIdx : 0);
+    }
+    function closeList() {
+      if (!isOpen) return;
+      isOpen = false; list.hidden = true;
+      wrap.classList.remove("open");
+      btn.setAttribute("aria-expanded", "false");
+      btn.removeAttribute("aria-activedescendant");
+    }
+    function choose(i) {
+      sel.value = options[i].value;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      sync(); closeList(); btn.focus();
+    }
+
+    btn.addEventListener("click", () => (isOpen ? closeList() : openList()));
+    btn.addEventListener("keydown", (e) => {
+      const k = e.key;
+      if (!isOpen) {
+        if (["ArrowDown", "ArrowUp", "Enter", " "].includes(k)) { e.preventDefault(); openList(); }
+        return;
+      }
+      if (k === "ArrowDown") { e.preventDefault(); setActive(active + 1); }
+      else if (k === "ArrowUp") { e.preventDefault(); setActive(active - 1); }
+      else if (k === "Home") { e.preventDefault(); setActive(0); }
+      else if (k === "End") { e.preventDefault(); setActive(items.length - 1); }
+      else if (k === "Enter" || k === " ") { e.preventDefault(); choose(active); }
+      else if (k === "Escape") { e.preventDefault(); closeList(); }
+      else if (k === "Tab") closeList();
+      else if (k.length === 1) {
+        typed += k.toLowerCase(); clearTimeout(typedTimer); typedTimer = setTimeout(() => (typed = ""), 600);
+        const hit = options.findIndex((o) => o.text.toLowerCase().startsWith(typed));
+        if (hit >= 0) setActive(hit);
+      }
+    });
+    list.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus on the trigger
+    list.addEventListener("click", (e) => { const li = e.target.closest("li"); if (li) choose(+li.dataset.i); });
+    list.addEventListener("mousemove", (e) => { const li = e.target.closest("li"); if (li && +li.dataset.i !== active) setActive(+li.dataset.i, false); });
+    document.addEventListener("pointerdown", (e) => { if (isOpen && !wrap.contains(e.target)) closeList(); });
+    sel.addEventListener("focus", () => btn.focus()); // label clicks and error focus land on the visible control
+
+    const api = { sync, close: closeList };
+    dropdowns.push(api);
+    sync();
+    return api;
+  }
+  const refreshDropdowns = () => dropdowns.forEach((d) => d.sync());
+
   /* ───────── 12-hour time pickers ───────── */
   function mountTimePicker(id) {
     const hours = Array.from({ length: 12 }, (_, i) => i + 1);
@@ -132,6 +243,7 @@
     $("#f-branch").insertAdjacentHTML("beforeend", CUR.branches.map((b) => `<option value="${b.code}">${b.code} – ${b.name}</option>`).join(""));
     $("#f-year").insertAdjacentHTML("beforeend", CUR.years.map((y, i) => `<option value="${i + 1}">${y}</option>`).join(""));
     mountTimePicker("tp-start"); mountTimePicker("tp-end");
+    $$("#login-form select").forEach((sel) => enhanceSelect(sel, { wide: sel.id === "f-branch" }));
   }
 
   function fillLogin() {
@@ -151,6 +263,7 @@
     $("#login-cancel").hidden = !p;
     $("#login-reset").hidden = !p;
     $("#login-error").hidden = true;
+    refreshDropdowns();
     $("#o-study").textContent = `${loginForm.elements.studyMin.value} min`;
     $("#o-break").textContent = `${loginForm.elements.breakMin.value} min`;
     paintSlider($("#f-study")); paintSlider($("#f-break"));
