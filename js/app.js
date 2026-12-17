@@ -1,0 +1,603 @@
+/* STG – Student Timetable Generator
+   Plain JavaScript, no dependencies. Data is stored in the browser (localStorage). */
+(() => {
+  "use strict";
+
+  /* ───────── Helpers ───────── */
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+
+  const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const DAYS_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  const SUBJECT_COLORS = ["#5c4130", "#86664b", "#9a7a3f", "#6b5a3a", "#a1634a", "#4d5b45", "#7a5b6b", "#58687a"];
+  const STORE_KEY = "stg:v1";
+
+  const toMin = (hhmm) => { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; };
+  const fmtTime = (min) => {
+    const h24 = Math.floor(min / 60) % 24, m = min % 60;
+    const h = h24 % 12 || 12;
+    return `${h}:${String(m).padStart(2, "0")} ${h24 < 12 ? "AM" : "PM"}`;
+  };
+  const fmtDate = (iso) => new Date(iso + "T00:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+  const daysUntil = (iso) => {
+    const t = new Date(); t.setHours(0, 0, 0, 0);
+    return Math.round((new Date(iso + "T00:00:00") - t) / 86400000);
+  };
+  const countdown = (iso) => {
+    const d = daysUntil(iso);
+    if (d < 0) return "Exam has passed";
+    if (d === 0) return "Today";
+    if (d === 1) return "Tomorrow";
+    return `In ${d} days`;
+  };
+
+  /* ───────── State ───────── */
+  const defaults = () => ({ profile: null, subjects: [], timetable: null });
+  let state = (() => {
+    try { return Object.assign(defaults(), JSON.parse(localStorage.getItem(STORE_KEY)) || {}); }
+    catch { return defaults(); }
+  })();
+  const save = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch { /* storage unavailable */ } };
+
+  let editing = false;
+  let currentTab = "subjects";
+
+  /* ───────── Toast ───────── */
+  let toastTimer;
+  function toast(msg) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+  }
+
+  /* ───────── Login / profile ───────── */
+  const loginForm = $("#login-form");
+
+  function buildDayPicker(selected) {
+    $("#day-picker").innerHTML = DAYS.map((d, i) =>
+      `<input type="checkbox" id="d-${i}" value="${i}" ${selected.includes(i) ? "checked" : ""}><label for="d-${i}" title="${DAYS_LONG[i]}">${d}</label>`
+    ).join("");
+  }
+
+  function paintSlider(input) {
+    const pct = ((input.value - input.min) / (input.max - input.min)) * 100;
+    input.style.setProperty("--fill", pct + "%");
+  }
+
+  function bindSliders() {
+    const study = $("#f-study"), brk = $("#f-break");
+    const upd = () => {
+      $("#o-study").textContent = `${study.value} min`;
+      $("#o-break").textContent = `${brk.value} min`;
+      paintSlider(study); paintSlider(brk);
+    };
+    study.addEventListener("input", upd);
+    brk.addEventListener("input", upd);
+    upd();
+  }
+
+  function updateInstLabel() {
+    const type = loginForm.elements.type.value;
+    $("#inst-label").textContent = `${type} name`;
+  }
+
+  function fillLogin() {
+    const p = state.profile;
+    buildDayPicker(p ? p.days : [0, 1, 2, 3, 4, 5]);
+    if (p) {
+      loginForm.elements.name.value = p.name;
+      loginForm.elements.klass.value = p.klass;
+      loginForm.elements.institution.value = p.institution;
+      loginForm.elements.type.value = p.type;
+      loginForm.elements.start.value = p.start;
+      loginForm.elements.end.value = p.end;
+      loginForm.elements.studyMin.value = p.studyMin;
+      loginForm.elements.breakMin.value = p.breakMin;
+    }
+    $("#login-submit").textContent = p ? "Save changes" : "Continue";
+    $("#login-cancel").hidden = !p;
+    $("#login-reset").hidden = !p;
+    $("#login-error").hidden = true;
+    updateInstLabel();
+    $("#o-study").textContent = `${loginForm.elements.studyMin.value} min`;
+    $("#o-break").textContent = `${loginForm.elements.breakMin.value} min`;
+    paintSlider($("#f-study")); paintSlider($("#f-break"));
+  }
+
+  function showLogin() {
+    $("#view-main").hidden = true;
+    $("#view-login").hidden = false;
+    fillLogin();
+    window.scrollTo(0, 0);
+  }
+
+  function showError(msg, field) {
+    const el = $("#login-error");
+    el.textContent = msg; el.hidden = false;
+    if (field) { field.classList.add("invalid"); field.focus(); }
+  }
+
+  loginForm.addEventListener("input", (e) => e.target.classList.remove("invalid"));
+  loginForm.addEventListener("change", (e) => { if (e.target.name === "type") updateInstLabel(); });
+
+  loginForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = loginForm.elements;
+    const name = f.name.value.trim(), klass = f.klass.value.trim(), institution = f.institution.value.trim();
+    if (!name) return showError("Enter your name to continue.", f.name);
+    if (!klass) return showError("Enter your class or year.", f.klass);
+    if (!institution) return showError(`Enter your ${f.type.value.toLowerCase()} name.`, f.institution);
+
+    const days = $$("#day-picker input:checked").map((i) => +i.value);
+    if (!days.length) return showError("Choose at least one study day.");
+
+    const studyMin = +f.studyMin.value, breakMin = +f.breakMin.value;
+    const start = f.start.value, end = f.end.value;
+    if (!start || !end) return showError("Set when your study day begins and ends.", f.start);
+    if (toMin(end) < toMin(start) + studyMin) return showError("Your study day is shorter than one session. Move the end time later or shorten the session.", f.end);
+
+    const profile = { name, klass, institution, type: f.type.value, start, end, studyMin, breakMin, days };
+
+    // If the schedule shape changed, the old timetable no longer fits.
+    const shape = (p) => p && JSON.stringify([p.start, p.end, p.studyMin, p.breakMin, p.days]);
+    if (shape(state.profile) !== shape(profile)) { state.timetable = null; editing = false; }
+
+    state.profile = profile;
+    save();
+    showMain();
+    toast("Profile saved");
+  });
+
+  $("#login-cancel").addEventListener("click", showMain);
+  $("#login-reset").addEventListener("click", (e) => {
+    const b = e.currentTarget;
+    if (!b.dataset.sure) {
+      b.dataset.sure = "1"; b.textContent = "Tap again to erase everything";
+      setTimeout(() => { delete b.dataset.sure; b.textContent = "Erase all data"; }, 3000);
+      return;
+    }
+    delete b.dataset.sure; b.textContent = "Erase all data";
+    state = defaults(); editing = false; save();
+    loginForm.reset(); showLogin();
+  });
+
+  /* ───────── Main shell ───────── */
+  function showMain() {
+    if (!state.profile) return showLogin();
+    $("#view-login").hidden = true;
+    $("#view-main").hidden = false;
+    const p = state.profile;
+    $("#who-name").textContent = p.name;
+    $("#who-meta").textContent = `${p.klass}, ${p.institution}`;
+    renderCards();
+    renderTimetable();
+    switchTab(currentTab, true);
+  }
+
+  $("#btn-profile").addEventListener("click", showLogin);
+
+  function moveInk() {
+    const sel = $(`.tab[aria-selected="true"]`);
+    const ink = $(".tab-ink");
+    if (!sel || !sel.offsetWidth) return;
+    ink.style.width = sel.offsetWidth + "px";
+    ink.style.transform = `translateX(${sel.offsetLeft}px)`;
+  }
+
+  function switchTab(tab, instant) {
+    currentTab = tab;
+    $$(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.tab === tab)));
+    $("#tab-subjects").hidden = tab !== "subjects";
+    $("#tab-timetable").hidden = tab !== "timetable";
+    if (instant) { const ink = $(".tab-ink"); ink.style.transition = "none"; moveInk(); ink.offsetWidth; ink.style.transition = ""; }
+    else moveInk();
+  }
+  $$(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab)));
+  window.addEventListener("resize", moveInk);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(moveInk);
+
+  /* ───────── Subjects & flash cards ───────── */
+  $("#subject-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const nameEl = $("#s-name");
+    const name = nameEl.value.trim();
+    if (!name) { nameEl.classList.add("invalid"); nameEl.focus(); return; }
+    if (state.subjects.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
+      toast(`${name} is already on your list`); nameEl.focus(); return;
+    }
+    state.subjects.push({
+      id: uid(), name,
+      teacher: $("#s-teacher").value.trim(),
+      exam: $("#s-exam").value || "",
+      color: SUBJECT_COLORS[state.subjects.length % SUBJECT_COLORS.length],
+    });
+    save();
+    e.target.reset();
+    nameEl.focus();
+    renderCards();
+    renderTimetable();
+  });
+  $("#s-name").addEventListener("input", (e) => e.target.classList.remove("invalid"));
+
+  function slotCounts() {
+    const counts = {};
+    const t = state.timetable;
+    if (t) Object.values(t.cells).forEach((id) => { if (id) counts[id] = (counts[id] || 0) + 1; });
+    return counts;
+  }
+
+  function renderCards() {
+    const counts = slotCounts();
+    $("#cards").innerHTML = state.subjects.map((s, i) => `
+      <article class="card" tabindex="0" role="button" aria-pressed="false" aria-label="${esc(s.name)} – flip card" data-id="${s.id}" style="--accent:${s.color}; animation-delay:${Math.min(i, 8) * 50}ms">
+        <div class="card-tilt"><div class="card-inner">
+          <div class="face front">
+            <h3>${esc(s.name)}</h3>
+            <div>
+              ${counts[s.id] ? `<p class="count">${counts[s.id]} ${counts[s.id] === 1 ? "session" : "sessions"} a week</p>` : ""}
+              <p class="hint">Tap to flip</p>
+            </div>
+          </div>
+          <div class="face back">
+            <dl>
+              <div><dt>Teacher</dt><dd>${s.teacher ? esc(s.teacher) : '<span class="none">Not added</span>'}</dd></div>
+              <div><dt>Exam</dt><dd>${s.exam ? `${fmtDate(s.exam)}<br><small class="none">${countdown(s.exam)}</small>` : '<span class="none">No date set</span>'}</dd></div>
+            </dl>
+            <button type="button" class="remove" data-remove>Remove subject</button>
+          </div>
+        </div></div>
+      </article>`).join("");
+  }
+
+  const cards = $("#cards");
+
+  function flip(card) {
+    const on = card.classList.toggle("flipped");
+    card.setAttribute("aria-pressed", String(on));
+    card.classList.remove("tracking");
+    card.style.setProperty("--rx", "0deg"); card.style.setProperty("--ry", "0deg");
+  }
+
+  cards.addEventListener("click", (e) => {
+    const card = e.target.closest(".card");
+    if (!card) return;
+    const rm = e.target.closest("[data-remove]");
+    if (rm) {
+      e.stopPropagation();
+      if (!rm.classList.contains("confirm")) {
+        rm.classList.add("confirm"); rm.textContent = "Tap again to confirm";
+        setTimeout(() => { if (rm.isConnected) { rm.classList.remove("confirm"); rm.textContent = "Remove subject"; } }, 2500);
+        return;
+      }
+      removeSubject(card.dataset.id, card);
+      return;
+    }
+    flip(card);
+  });
+
+  cards.addEventListener("keydown", (e) => {
+    const card = e.target.closest(".card");
+    if (card && e.target === card && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); flip(card); }
+  });
+
+  // Touch / mouse feedback: card dips under a finger, and tilts toward the pointer on desktop.
+  cards.addEventListener("pointerdown", (e) => { const c = e.target.closest(".card"); if (c && !e.target.closest("[data-remove]")) c.classList.add("pressed"); });
+  const unpress = () => $$(".card.pressed", cards).forEach((c) => c.classList.remove("pressed"));
+  ["pointerup", "pointercancel", "pointerleave"].forEach((ev) => cards.addEventListener(ev, unpress, true));
+  cards.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse") return;
+    const c = e.target.closest(".card");
+    if (!c || c.classList.contains("flipped")) return;
+    const r = c.getBoundingClientRect();
+    const px = (e.clientX - r.left) / r.width - .5, py = (e.clientY - r.top) / r.height - .5;
+    c.classList.add("tracking");
+    c.style.setProperty("--ry", (px * 10).toFixed(2) + "deg");
+    c.style.setProperty("--rx", (-py * 10).toFixed(2) + "deg");
+  });
+  cards.addEventListener("pointerout", (e) => {
+    const c = e.target.closest(".card");
+    if (c && !c.contains(e.relatedTarget)) { c.classList.remove("tracking"); c.style.setProperty("--rx", "0deg"); c.style.setProperty("--ry", "0deg"); }
+  });
+
+  function removeSubject(id, card) {
+    card.classList.add("removing");
+    setTimeout(() => {
+      state.subjects = state.subjects.filter((s) => s.id !== id);
+      if (state.timetable) Object.keys(state.timetable.cells).forEach((k) => { if (state.timetable.cells[k] === id) state.timetable.cells[k] = null; });
+      save(); renderCards(); renderTimetable();
+    }, 380);
+  }
+
+  /* ───────── Timetable generation ───────── */
+  function buildSlots(p) {
+    const slots = [];
+    const end = toMin(p.end);
+    let t = toMin(p.start);
+    while (t + p.studyMin <= end) {
+      slots.push({ type: "study", start: t, end: t + p.studyMin });
+      t += p.studyMin;
+      if (t + p.breakMin + p.studyMin <= end) { slots.push({ type: "break", start: t, end: t + p.breakMin }); t += p.breakMin; }
+      else break;
+    }
+    return slots;
+  }
+
+  // Subjects with nearer exams receive more sessions.
+  function weightOf(s) {
+    if (!s.exam) return 2;
+    const d = daysUntil(s.exam);
+    if (d < 0) return .25;
+    return 1 + 5 / (1 + d / 10);
+  }
+
+  function generate() {
+    const p = state.profile, subs = state.subjects;
+    const slots = buildSlots(p);
+    const days = [...p.days].sort((a, b) => a - b);
+    const studyIdx = slots.map((s, i) => (s.type === "study" ? i : -1)).filter((i) => i >= 0);
+    const total = studyIdx.length * days.length;
+
+    // Quotas by largest remainder
+    const weights = subs.map(weightOf), wSum = weights.reduce((a, b) => a + b, 0);
+    const raw = weights.map((w) => (w / wSum) * total);
+    const quota = raw.map(Math.floor);
+    let left = total - quota.reduce((a, b) => a + b, 0);
+    raw.map((r, i) => [r - Math.floor(r), i]).sort((a, b) => b[0] - a[0]).forEach(([, i]) => { if (left > 0) { quota[i]++; left--; } });
+    const remaining = [...quota];
+
+    const cells = {};
+    const usedToday = days.map(() => subs.map(() => 0));
+    const prev = days.map(() => -1);
+
+    studyIdx.forEach((si) => {
+      days.forEach((d, di) => {
+        let best = -1, bestScore = -Infinity;
+        subs.forEach((s, i) => {
+          if (remaining[i] <= 0) return;
+          let score = remaining[i] / Math.max(quota[i], 1) - usedToday[di][i] * 0.45 + Math.random() * 0.12;
+          if (i === prev[di] && subs.length > 1) score -= 5;
+          if (score > bestScore) { bestScore = score; best = i; }
+        });
+        if (best < 0) best = (si + di) % subs.length;
+        remaining[best]--; usedToday[di][best]++; prev[di] = best;
+        cells[`${d}-${si}`] = subs[best].id;
+      });
+    });
+
+    state.timetable = { days, slots, cells, generatedAt: Date.now() };
+    save();
+  }
+
+  $("#btn-generate").addEventListener("click", () => {
+    if (!state.subjects.length) { toast("Add at least one subject first"); switchTab("subjects"); $("#s-name").focus(); return; }
+    editing = false;
+    generate();
+    renderTimetable(true);
+    renderCards();
+    toast(state.timetable ? "Timetable generated" : "");
+  });
+
+  $("#btn-print").addEventListener("click", () => window.print());
+
+  /* ───────── Timetable rendering ───────── */
+  const subjectById = (id) => state.subjects.find((s) => s.id === id);
+
+  function chipHTML(id, key) {
+    const s = subjectById(id);
+    if (!s) return `<div class="empty-slot" aria-hidden="true">·</div>`;
+    return `<div class="chip" style="--chip:${s.color}" ${editing ? `data-drag="cell:${key}"` : ""}>
+      <span class="nm">${esc(s.name)}</span>
+      ${editing ? `<button type="button" class="x" data-clear="${key}" aria-label="Clear ${esc(s.name)} from this slot">×</button>` : ""}
+    </div>`;
+  }
+
+  function renderGrid(animate) {
+    const t = state.timetable, grid = $("#tt-grid");
+    const n = t.days.length;
+    grid.style.setProperty("--n", n);
+    grid.classList.toggle("editing", editing);
+    let html = `<div class="row head" style="--n:${n}"><div></div>${t.days.map((d) => `<div class="dayh" role="columnheader">${DAYS[d]}</div>`).join("")}</div>`;
+    t.slots.forEach((s, si) => {
+      const time = `<div class="time">${fmtTime(s.start)}<small>${fmtTime(s.end)}</small></div>`;
+      const i = animate ? ` style="--n:${n};--i:${si + 1}"` : ` style="--n:${n};animation:none"`;
+      if (s.type === "break") {
+        html += `<div class="row brk-row"${i}>${time}<div class="brk-cell">Break, ${s.end - s.start} min</div></div>`;
+      } else {
+        html += `<div class="row"${i} role="row">${time}${t.days.map((d) => {
+          const key = `${d}-${si}`;
+          return `<div class="slot" role="cell" data-key="${key}" aria-label="${DAYS_LONG[d]} ${fmtTime(s.start)}">${chipHTML(t.cells[key], key)}</div>`;
+        }).join("")}</div>`;
+      }
+    });
+    grid.innerHTML = html;
+  }
+
+  function renderLegend() {
+    const counts = slotCounts();
+    $("#legend").innerHTML = state.subjects.map((s) => `
+      <div class="chip" style="--chip:${s.color}" ${editing ? `data-drag="subj:${s.id}"` : ""}>
+        <span class="nm">${esc(s.name)}</span>
+        <small>${counts[s.id] || 0} ${(counts[s.id] || 0) === 1 ? "session" : "sessions"} a week</small>
+      </div>`).join("");
+  }
+
+  function renderTimetable(animate) {
+    const p = state.profile;
+    if (!p) return;
+    const t = state.timetable;
+    const slotCount = buildSlots(p).filter((s) => s.type === "study").length;
+    $("#tt-sub").textContent = `${slotCount} study ${slotCount === 1 ? "session" : "sessions"} a day, ${p.studyMin} min each with ${p.breakMin} min breaks. ${fmtTime(toMin(p.start))} to ${fmtTime(toMin(p.end))}.`;
+
+    $("#btn-generate").textContent = t ? "Regenerate" : "Generate timetable";
+    $("#btn-generate").classList.toggle("ghost", !!t);
+    $("#btn-generate").classList.toggle("primary", !t);
+    $("#btn-print").hidden = !t;
+    $("#tt-scroll").hidden = !t;
+    $("#edit-panel").hidden = !t;
+    $("#tt-empty").hidden = !!t;
+    if (!t) {
+      $("#tt-empty").textContent = state.subjects.length
+        ? "Your subjects are ready. Generate a timetable and sessions will be shared out, giving more time to the nearest exams."
+        : "Add your subjects first, then come back to generate your timetable.";
+      return;
+    }
+    renderGrid(animate);
+    renderLegend();
+    syncEditUI();
+  }
+
+  function syncEditUI() {
+    const panel = $("#edit-panel");
+    panel.classList.toggle("editing", editing);
+    $("#btn-edit").textContent = editing ? "Done editing" : "Edit timetable";
+    $("#btn-edit").classList.toggle("on", editing);
+    $("#edit-hint").textContent = editing
+      ? "Drag a session onto another slot to swap them, or drag a subject from below onto any slot. Use × to empty a slot."
+      : "Open edit mode to rearrange your week.";
+  }
+
+  $("#btn-edit").addEventListener("click", () => {
+    editing = !editing;
+    renderGrid(false);
+    renderLegend();
+    syncEditUI();
+    if (!editing) { save(); renderCards(); toast("Timetable saved"); }
+  });
+
+  // Clear a slot
+  $("#tt-grid").addEventListener("click", (e) => {
+    const x = e.target.closest("[data-clear]");
+    if (!x) return;
+    state.timetable.cells[x.dataset.clear] = null;
+    save(); renderGrid(false); renderLegend();
+    const slot = $(`.slot[data-key="${x.dataset.clear}"]`); if (slot) slot.classList.add("settle");
+  });
+
+  /* ───────── Drag and drop (pointer events: works with mouse, touch and pen) ───────── */
+  let drag = null;
+
+  function onPointerDown(e) {
+    if (!editing || (e.pointerType === "mouse" && e.button !== 0)) return;
+    if (e.target.closest("[data-clear]")) return;
+    const chip = e.target.closest("[data-drag]");
+    if (!chip) return;
+    const rect = chip.getBoundingClientRect();
+    drag = {
+      chip, id: e.pointerId, source: chip.dataset.drag,
+      sx: e.clientX, sy: e.clientY, ox: e.clientX - rect.left, oy: e.clientY - rect.top,
+      w: rect.width, started: false, ghost: null, over: null,
+    };
+    try { chip.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    chip.addEventListener("pointermove", onPointerMove);
+    chip.addEventListener("pointerup", onPointerUp);
+    chip.addEventListener("pointercancel", onPointerCancel);
+  }
+
+  function startDrag() {
+    const d = drag;
+    d.started = true;
+    const ghost = d.chip.cloneNode(true);
+    ghost.removeAttribute("data-drag");
+    ghost.classList.add("ghost-chip");
+    ghost.style.width = d.w + "px";
+    document.body.appendChild(ghost);
+    d.ghost = ghost;
+    d.chip.classList.add("dragging");
+    document.body.classList.add("is-dragging");
+  }
+
+  function placeGhost(x, y) {
+    const d = drag;
+    d.ghost.style.transform = `translate(${x - d.ox}px, ${y - d.oy}px) scale(1.06) rotate(-2deg)`;
+  }
+
+  function setOver(slot) {
+    if (drag.over === slot) return;
+    if (drag.over) drag.over.classList.remove("over");
+    drag.over = slot;
+    if (slot) slot.classList.add("over");
+  }
+
+  function onPointerMove(e) {
+    const d = drag;
+    if (!d || e.pointerId !== d.id) return;
+    if (!d.started) {
+      if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 6) return;
+      startDrag();
+    }
+    e.preventDefault();
+    placeGhost(e.clientX, e.clientY);
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    setOver(el ? el.closest(".slot[data-key]") : null);
+
+    // Scroll when dragging near the edges of the viewport / grid.
+    const m = 70, vh = window.innerHeight;
+    d.scrollY = e.clientY < m ? -14 : e.clientY > vh - m ? 14 : 0;
+    const sc = $("#tt-scroll"), sr = sc.getBoundingClientRect();
+    d.scrollX = e.clientX < sr.left + m ? -14 : e.clientX > sr.right - m ? 14 : 0;
+    if (!d.raf) d.raf = requestAnimationFrame(autoScroll);
+  }
+
+  function autoScroll() {
+    const d = drag;
+    if (!d || !d.started) return;
+    if (d.scrollY) window.scrollBy(0, d.scrollY);
+    if (d.scrollX) $("#tt-scroll").scrollLeft += d.scrollX;
+    d.raf = (d.scrollX || d.scrollY) ? requestAnimationFrame(autoScroll) : 0;
+  }
+
+  function endDrag(apply) {
+    const d = drag;
+    if (!d) return;
+    d.chip.removeEventListener("pointermove", onPointerMove);
+    d.chip.removeEventListener("pointerup", onPointerUp);
+    d.chip.removeEventListener("pointercancel", onPointerCancel);
+    try { d.chip.releasePointerCapture(d.id); } catch { /* ignore */ }
+    if (d.raf) cancelAnimationFrame(d.raf);
+    let touched = [];
+    if (d.started) {
+      const target = d.over;
+      if (d.ghost) d.ghost.remove();
+      d.chip.classList.remove("dragging");
+      if (target) target.classList.remove("over");
+      document.body.classList.remove("is-dragging");
+      if (apply && target) touched = applyDrop(d.source, target.dataset.key);
+    }
+    drag = null;
+    if (touched.length) {
+      save(); renderGrid(false); renderLegend();
+      touched.forEach((k) => { const el = $(`.slot[data-key="${k}"]`); if (el) el.classList.add("settle"); });
+    }
+  }
+  const onPointerUp = () => endDrag(true);
+  const onPointerCancel = () => endDrag(false);
+
+  function applyDrop(source, targetKey) {
+    const cells = state.timetable.cells;
+    const [kind, ref] = [source.slice(0, source.indexOf(":")), source.slice(source.indexOf(":") + 1)];
+    if (kind === "cell") {
+      if (ref === targetKey) return [];
+      [cells[ref], cells[targetKey]] = [cells[targetKey] || null, cells[ref] || null];
+      return [ref, targetKey];
+    }
+    if (kind === "subj") {
+      if (cells[targetKey] === ref) return [];
+      cells[targetKey] = ref;
+      return [targetKey];
+    }
+    return [];
+  }
+
+  $("#tt-grid").addEventListener("pointerdown", onPointerDown);
+  $("#legend").addEventListener("pointerdown", onPointerDown);
+  // Prevent the browser's native image/text drag from interfering.
+  document.addEventListener("dragstart", (e) => { if (editing) e.preventDefault(); });
+
+  /* ───────── Boot ───────── */
+  bindSliders();
+  state.profile ? showMain() : showLogin();
+})();
